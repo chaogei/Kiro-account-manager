@@ -1556,6 +1556,7 @@ export const useAccountsStore = create<AccountsStore>()((set, get) => ({
     const accountsToCheck: Array<{
       id: string
       email: string
+      profileArn?: string
       credentials: {
         accessToken: string
         refreshToken?: string
@@ -1575,6 +1576,7 @@ export const useAccountsStore = create<AccountsStore>()((set, get) => ({
       accountsToCheck.push({
         id,
         email: account.email,
+        profileArn: account.profileArn || account.credentials.profileArn,
         credentials: {
           accessToken: account.credentials.accessToken,
           refreshToken: account.credentials.refreshToken,

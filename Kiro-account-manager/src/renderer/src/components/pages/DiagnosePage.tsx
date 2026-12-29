@@ -200,10 +200,11 @@ export function DiagnosePage(): React.ReactNode {
           refreshToken: cred.refreshToken,
           clientId: cred.clientId,
           clientSecret: cred.clientSecret,
+          startUrl: cred.startUrl,
           region: cred.region,
           authMethod: cred.authMethod,
-          provider: cred.provider,
-          profileArn: account.profileArn,
+          provider: cred.provider || account.idp,
+          profileArn: account.profileArn || cred.profileArn,
           machineId: account.machineId,
           expiresAt: cred.expiresAt,
           proxyUrl: getAccountProxyUrl(account.id)
