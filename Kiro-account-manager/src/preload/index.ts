@@ -49,6 +49,7 @@ const api = {
     id: string
     email: string
     idp?: string
+    profileArn?: string
     needsTokenRefresh?: boolean
     machineId?: string  // 账户绑定的设备 ID
     credentials: {
@@ -59,8 +60,9 @@ const api = {
       authMethod?: string
       accessToken?: string
       provider?: string
+      profileArn?: string
     }
-  }>, concurrency?: number, syncInfo?: boolean): Promise<{ success: boolean; completed: number; successCount: number; failedCount: number }> => {
+  }>, concurrency?: number, syncInfo?: boolean): Promise<{ success: boolean; completed: number; successCount: number; failedCount: number; tokenSuccessCount: number; tokenFailedCount: number; infoSuccessCount: number; infoFailedCount: number }> => {
     return ipcRenderer.invoke('background-batch-refresh', accounts, concurrency, syncInfo)
   },
 
@@ -90,6 +92,7 @@ const api = {
   backgroundBatchCheck: (accounts: Array<{
     id: string
     email: string
+    profileArn?: string
     credentials: {
       accessToken: string
       refreshToken?: string
@@ -1277,7 +1280,7 @@ const api = {
   diagnoseAccountLiveness: (params: {
     account: {
       id?: string; email?: string; accessToken?: string; refreshToken?: string
-      clientId?: string; clientSecret?: string; region?: string
+      clientId?: string; clientSecret?: string; region?: string; startUrl?: string
       authMethod?: 'social' | 'idc' | 'IdC' | 'external_idp'; provider?: string
       profileArn?: string; machineId?: string; expiresAt?: number; proxyUrl?: string
     }

@@ -27,6 +27,7 @@ import {
 } from './kiroAuthSync'
 import { openaiToKiro } from './proxy/translator'
 import { getSystemProxy, safeCreateProxyAgent } from './proxy/systemProxy'
+import { getAccountProvider, getKiroApiEndpoint, getKiroProfileRegion } from './kiroRegions'
 import { proxyLogStore, interceptConsole } from './proxy/logger'
 import { registerIPCHandlers as registerRegistrationHandlers } from './registration/ipc-handlers'
 import { registerProxyPoolIpcHandlers } from './ipc/proxyPool'
@@ -105,15 +106,9 @@ const KIRO_REST_API_ENDPOINTS: Record<string, string> = {
   'eu-central-1': 'https://q.eu-central-1.amazonaws.com'
 }
 
-// 根据 SSO 区域映射到最近的 REST API 端点
-function getRestApiBase(ssoRegion?: string): string {
-  if (!ssoRegion) return KIRO_REST_API_ENDPOINTS['us-east-1']
-  // 如果是支持的端点区域，直接使用
-  if (KIRO_REST_API_ENDPOINTS[ssoRegion]) return KIRO_REST_API_ENDPOINTS[ssoRegion]
-  // EU 区域映射到 eu-central-1
-  if (ssoRegion.startsWith('eu-')) return KIRO_REST_API_ENDPOINTS['eu-central-1']
-  // 其他区域默认 us-east-1
-  return KIRO_REST_API_ENDPOINTS['us-east-1']
+// Use the profile region for runtime requests, with the login region as a fallback.
+function getRestApiBase(ssoRegion?: string, profileArn?: string): string {
+  return getKiroApiEndpoint(ssoRegion, profileArn)
 }
 
 // 获取备用 REST API 端点（用于 fallback）
@@ -1160,13 +1155,13 @@ async function getUsageLimitsRest(
   accessToken: string,
   profileArn?: string,
   accountMachineId?: string,  // 账户绑定的设备 ID
-  ssoRegion?: string,         // SSO 区域，用于选择正确的 REST API 端点
+  ssoRegion?: string,         // Authentication region, used only when no profile ARN is available
   email?: string              // 用于日志标识
 ): Promise<UsageLimitsResponse> {
   // 优先使用账户绑定的设备 ID，其次使用 K-Proxy 全局设备 ID
   const machineId = accountMachineId || getCurrentMachineId()
   const logTag = email || `token:${accessToken?.slice(-6) || '?'}`
-  console.log(`[Kiro REST API] GetUsageLimits [${logTag}] region=${ssoRegion || 'default'}`)
+  console.log(`[Kiro REST API] GetUsageLimits [${logTag}] profileRegion=${getKiroProfileRegion(ssoRegion, profileArn)}`)
   
   const params = new URLSearchParams({
     origin: 'AI_EDITOR',
@@ -1178,14 +1173,14 @@ async function getUsageLimitsRest(
   }
   const path = `/getUsageLimits?${params.toString()}`
   
-  // 根据 SSO 区域选择主端点
-  const primaryBase = getRestApiBase(ssoRegion)
+  // An existing profile ARN determines the runtime region independently of OIDC.
+  const primaryBase = getRestApiBase(ssoRegion, profileArn)
   const fallbackBase = getFallbackRestApiBase(ssoRegion)
   
   let response = await fetchRestApi(primaryBase, path, accessToken, machineId)
   
-  // 如果主端点返回 403，尝试备用端点
-  if (response.status === 403) {
+  // Discover a region only when no profile ARN already fixes the destination.
+  if (response.status === 403 && !profileArn) {
     console.log(`[Kiro REST API] Primary 403, fallback → ${fallbackBase}`)
     response = await fetchRestApi(fallbackBase, path, accessToken, machineId)
   }
@@ -1261,10 +1256,17 @@ async function getUsageAndLimits(
   idp: string = 'BuilderId',
   profileArn?: string,
   accountMachineId?: string,  // 账户绑定的设备 ID
-  ssoRegion?: string,         // SSO 区域，用于选择正确的 REST API 端点
+  ssoRegion?: string,         // Authentication region, kept separate from the profile region
   email?: string              // 用于日志标识
 ): Promise<UnifiedUsageResponse> {
-  if (currentUsageApiType === 'rest') {
+  if (idp === 'Enterprise' && !profileArn) {
+    profileArn = await fetchEnterpriseProfileArn({
+      id: '', accessToken, region: ssoRegion, provider: idp, machineId: accountMachineId
+    })
+    if (!profileArn) throw new Error('No accessible Kiro profile was found for this Enterprise account')
+  }
+  // Enterprise Identity Center tokens use the regional runtime API.
+  if (currentUsageApiType === 'rest' || idp === 'Enterprise') {
     // 使用 REST API (GetUsageLimits)
     const result = await getUsageLimitsRest(accessToken, profileArn, accountMachineId, ssoRegion, email)
     // REST API 返回的字段名和 CBOR API 相同，直接返回
@@ -1392,8 +1394,27 @@ interface UserInfoResponse {
   featureFlags?: string[]
 }
 
-async function getUserInfo(accessToken: string, idp: string = 'BuilderId', accountMachineId?: string, email?: string): Promise<UserInfoResponse> {
+async function getUserInfo(accessToken: string, idp: string = 'BuilderId', accountMachineId?: string, email?: string, profileArn?: string, authRegion?: string): Promise<UserInfoResponse> {
+  if (idp === 'Enterprise') {
+    const usage = await getUsageAndLimits(accessToken, idp, profileArn, accountMachineId, authRegion, email)
+    return { ...usage.userInfo, idp }
+  }
   return kiroApiRequest<UserInfoResponse>('GetUserInfo', { origin: 'KIRO_IDE' }, accessToken, idp, accountMachineId, email)
+}
+
+async function getAccountInfo(accessToken: string, idp: string, profileArn?: string, machineId?: string, authRegion?: string, email?: string): Promise<{ usageResult: UnifiedUsageResponse; userInfoResult?: UserInfoResponse }> {
+  if (idp === 'Enterprise') {
+    const usageResult = await getUsageAndLimits(accessToken, idp, profileArn, machineId, authRegion, email)
+    return { usageResult, userInfoResult: usageResult.userInfo }
+  }
+  const [usageResult, userInfoResult] = await Promise.all([
+    getUsageAndLimits(accessToken, idp, profileArn, machineId, authRegion, email),
+    getUserInfo(accessToken, idp, machineId, email).catch((error: Error) => {
+      if (error.message.includes('423') || error.message.includes('AccountSuspended')) throw error
+      return undefined
+    })
+  ])
+  return { usageResult, userInfoResult }
 }
 
 // 定义自定义协议
@@ -1875,6 +1896,7 @@ const PROACTIVE_RENEWAL_LEAD_MS = 15 * 60 * 1000
 // poolRefreshInFlightIds 去重，避免对同一 refreshToken 并发刷新把其中一个用作废。
 type BackgroundRefreshAccount = {
   id: string
+  email?: string
   idp?: string
   profileArn?: string
   needsTokenRefresh?: boolean
@@ -2838,7 +2860,7 @@ app.whenReady().then(async () => {
 
   // IPC: 账号测活 —— 指定账号走反代逻辑（callKiroApi，与反代服务器同一底层调用）
   // 给指定模型发一条测试消息，验证账号是否能正常返回，用于一键诊断"账号测活"功能
-  ipcMain.handle('diagnose:account-liveness', async (_event, params: {
+  const diagnoseAccountLiveness = async (params: {
     account: {
       id?: string
       email?: string
@@ -2846,6 +2868,7 @@ app.whenReady().then(async () => {
       refreshToken?: string
       clientId?: string
       clientSecret?: string
+      startUrl?: string
       region?: string
       authMethod?: 'social' | 'idc' | 'IdC' | 'external_idp'
       provider?: string
@@ -2873,19 +2896,30 @@ app.whenReady().then(async () => {
     try {
       // 1) Token 即将过期/已过期 → 先刷新（走账号绑定代理）
       let accessToken = acc.accessToken
+      let refreshToken = acc.refreshToken
+      let expiresAt = acc.expiresAt
+      let profileArn = acc.profileArn
       const needsRefresh = acc.expiresAt ? (acc.expiresAt - Date.now() < 60_000) : false
       if (needsRefresh && acc.refreshToken) {
-        try {
-          const r = await refreshTokenByMethod(
-            acc.refreshToken,
-            acc.clientId || '',
-            acc.clientSecret || '',
-            acc.region || 'us-east-1',
-            acc.authMethod,
-            acc.proxyUrl
-          )
-          if (r.success && r.accessToken) accessToken = r.accessToken
-        } catch { /* 刷新失败则用原 token 尝试，让真实错误暴露出来 */ }
+        const refreshed = await refreshAccountToken({
+          id: acc.id,
+          idp: acc.provider,
+          profileArn,
+          machineId: acc.machineId,
+          proxyUrl: acc.proxyUrl,
+          credentials: { ...acc }
+        })
+        if (!refreshed.success || !refreshed.data) {
+          throw new Error(refreshed.error?.message || 'Token refresh failed')
+        }
+        accessToken = refreshed.data.accessToken
+        refreshToken = refreshed.data.refreshToken
+        expiresAt = Date.now() + refreshed.data.expiresIn * 1000
+        profileArn = refreshed.data.profileArn || profileArn
+        // Keep rotated credentials even if the subsequent liveness request fails.
+        if (acc.id) mainWindow?.webContents.send('background-refresh-result', {
+          id: acc.id, success: true, data: { ...refreshed.data, profileArn }
+        })
       }
 
       // 2) 构建 ProxyAccount（callKiroApi 需要的账号结构）
@@ -2893,16 +2927,16 @@ app.whenReady().then(async () => {
         id: acc.id || 'diagnose',
         email: acc.email,
         accessToken,
-        refreshToken: acc.refreshToken,
+        refreshToken,
         clientId: acc.clientId,
         clientSecret: acc.clientSecret,
         region: acc.region || 'us-east-1',
         authMethod: acc.authMethod,
-        provider: acc.provider,
-        profileArn: acc.profileArn,
+        provider: getAccountProvider(acc.provider, undefined, acc.authMethod),
+        profileArn,
         machineId: acc.machineId,
         proxyUrl: acc.proxyUrl,
-        expiresAt: acc.expiresAt
+        expiresAt
       }
 
       // 3) 构建最小 OpenAI chat 请求 → 转 Kiro payload
@@ -2940,7 +2974,8 @@ app.whenReady().then(async () => {
     } finally {
       clearTimeout(timer)
     }
-  })
+  }
+  ipcMain.handle('diagnose:account-liveness', (_event, params) => diagnoseAccountLiveness(params))
 
   // IPC: 加载账号数据
   ipcMain.handle('load-accounts', async () => {
@@ -2971,9 +3006,16 @@ app.whenReady().then(async () => {
   })
 
   // IPC: 刷新账号 Token（支持 IdC 和社交登录）
-  ipcMain.handle('refresh-account-token', async (_event, account) => {
+  const refreshAccountToken = async (account: {
+    id?: string; email?: string; idp?: string; profileArn?: string; machineId?: string; proxyUrl?: string
+    credentials?: {
+      refreshToken?: string; clientId?: string; clientSecret?: string; region?: string
+      authMethod?: string; startUrl?: string; provider?: string; profileArn?: string
+    }
+  }) => {
     try {
-      const { refreshToken, clientId, clientSecret, region, authMethod, startUrl, provider } = account.credentials || {}
+      const { refreshToken, clientId, clientSecret, region, authMethod, startUrl, provider: credentialProvider } = account.credentials || {}
+      const provider = getAccountProvider(credentialProvider, account.idp, authMethod)
 
       if (!refreshToken) {
         return { success: false, error: { message: '缺少 Refresh Token' } }
@@ -2988,6 +3030,7 @@ app.whenReady().then(async () => {
       const boundProxyUrl = proxyServer
         ? (proxyServer.getAccountPool().getAccount(account.id || '')?.proxyUrl)
         : undefined
+      const refreshProxyUrl = boundProxyUrl || account.proxyUrl
 
       console.log(`[IPC] Refreshing token (authMethod: ${authMethod || 'IdC'})...${boundProxyUrl ? ' [via bound proxy]' : ''}`)
 
@@ -2998,7 +3041,7 @@ app.whenReady().then(async () => {
         clientSecret || '',
         region || 'us-east-1',
         authMethod,
-        boundProxyUrl
+        refreshProxyUrl
       )
 
       if (!refreshResult.success || !refreshResult.accessToken) {
@@ -3022,7 +3065,7 @@ app.whenReady().then(async () => {
         const matchByLastSwitch = !!account.id && lastSwitchedAccountId === account.id
         if (matchByRefresh || matchByLastSwitch) {
           const resolvedProfileArn = resolveProfileArnForWrite({
-            profileArn: account.profileArn,
+            profileArn: account.profileArn || account.credentials?.profileArn || diskToken?.profileArn,
             authMethod,
             provider,
             region
@@ -3102,7 +3145,8 @@ app.whenReady().then(async () => {
         error: { message: error instanceof Error ? error.message : 'Unknown error' }
       }
     }
-  })
+  }
+  ipcMain.handle('refresh-account-token', (_event, account) => refreshAccountToken(account))
 
   // ============ 主动续期开关 IPC ============
   // 启用后，账号管理器会在 IDE 当前激活账号的 token 剩 PROACTIVE_RENEWAL_LEAD_MS（默认 15 分钟）时
@@ -3513,13 +3557,9 @@ app.whenReady().then(async () => {
         : undefined
 
       // 确定正确的 idp：优先使用 credentials.provider，否则回退到 account.idp
-      // 社交登录使用实际的 provider (Github/Google)，IdC 使用 BuilderId
-      let idp = 'BuilderId'
-      if (authMethod === 'social') {
-        idp = provider || account.idp || 'BuilderId'
-      } else if (provider) {
-        idp = provider
-      }
+      // Preserve Enterprise provider metadata for Identity Center logins.
+      const idp = getAccountProvider(provider, account.idp, authMethod)
+      const profileArn = account.profileArn || account.credentials?.profileArn
 
       if (!accessToken) {
         console.log('[IPC] Missing accessToken')
@@ -3531,17 +3571,10 @@ app.whenReady().then(async () => {
 
       // 第一次尝试：使用当前 accessToken
       try {
-        // 并行调用 GetUserInfo 和 getUsageAndLimits
-        const [userInfoResult, usageResult] = await Promise.all([
-          getUserInfo(accessToken, idp, accountMachineId, account?.email).catch((err: Error) => {
-            // 封禁错误不能吞掉，必须向上抛出
-            if (err.message.includes('423') || err.message.includes('AccountSuspended')) {
-              throw err
-            }
-            return undefined
-          }),
-          getUsageAndLimits(accessToken, idp, undefined, accountMachineId, region, account?.email)
-        ])
+        // Enterprise user information is included in the regional usage response.
+        const { userInfoResult, usageResult } = await getAccountInfo(
+          accessToken, idp, profileArn, accountMachineId, region, account?.email
+        )
         return parseUsageResponse(usageResult, undefined, userInfoResult)
       } catch (apiError) {
         const errorMsg = apiError instanceof Error ? apiError.message : ''
@@ -3574,16 +3607,10 @@ app.whenReady().then(async () => {
           if (refreshResult.success && refreshResult.accessToken) {
             console.log('[IPC] Token refreshed, retrying API call...')
             
-            // 用新 token 并行调用 GetUserInfo 和 getUsageAndLimits
-            const [userInfoResult, usageResult] = await Promise.all([
-              getUserInfo(refreshResult.accessToken, idp, accountMachineId).catch((err: Error) => {
-                if (err.message.includes('423') || err.message.includes('AccountSuspended')) {
-                  throw err
-                }
-                return undefined
-              }),
-              getUsageAndLimits(refreshResult.accessToken, idp, undefined, accountMachineId, region)
-            ])
+            // Retry the same account information flow with the refreshed token.
+            const { userInfoResult, usageResult } = await getAccountInfo(
+              refreshResult.accessToken, idp, profileArn, accountMachineId, region, account?.email
+            )
             
             // 返回结果并包含新凭证
             return parseUsageResponse(usageResult, {
@@ -3613,12 +3640,14 @@ app.whenReady().then(async () => {
   })
 
   // IPC: 后台批量刷新账号（在主进程执行，不阻塞 UI）
-  const backgroundBatchRefresh = async (accounts: BackgroundRefreshAccount[], concurrency: number = 10, syncInfo: boolean = true): Promise<{ success: boolean; completed: number; successCount: number; failedCount: number }> => {
+  const backgroundBatchRefresh = async (accounts: BackgroundRefreshAccount[], concurrency: number = 10, syncInfo: boolean = true): Promise<{ success: boolean; completed: number; successCount: number; failedCount: number; tokenSuccessCount: number; tokenFailedCount: number; infoSuccessCount: number; infoFailedCount: number }> => {
     console.log(`[BackgroundRefresh] Starting batch refresh for ${accounts.length} accounts, concurrency: ${concurrency}, syncInfo: ${syncInfo}`)
     
     let completed = 0
     let success = 0
     let failed = 0
+    let infoSuccessCount = 0
+    let infoFailedCount = 0
 
     // 串行处理每批，避免并发过高
     for (let i = 0; i < accounts.length; i += concurrency) {
@@ -3643,12 +3672,7 @@ app.whenReady().then(async () => {
               : undefined
 
             // 确定正确的 idp
-            let idp = 'BuilderId'
-            if (authMethod === 'social') {
-              idp = provider || account.idp || 'BuilderId'
-            } else if (provider) {
-              idp = provider
-            }
+            const idp = getAccountProvider(provider, account.idp, authMethod)
             
             let newAccessToken = accessToken
             let newRefreshToken = refreshToken
@@ -3784,54 +3808,14 @@ app.whenReady().then(async () => {
             let subscriptionData: { type: string; title: string; daysRemaining?: number; expiresAt?: number; overageCapability?: string; upgradeCapability?: string; subscriptionManagementTarget?: string } | undefined
             let status = 'active'
             let errorMessage: string | undefined
+            const infoErrors: string[] = []
 
             if (syncInfo) {
               // 调用 getUsageAndLimits API（根据配置选择 REST 或 CBOR 格式）
               try {
-                interface UsageBreakdownItem {
-                  resourceType?: string
-                  displayName?: string
-                  currentUsage?: number
-                  currentUsageWithPrecision?: number
-                  usageLimit?: number
-                  usageLimitWithPrecision?: number
-                  freeTrialInfo?: {
-                    freeTrialStatus?: string
-                    usageLimit?: number
-                    usageLimitWithPrecision?: number
-                    currentUsage?: number
-                    currentUsageWithPrecision?: number
-                    freeTrialExpiry?: string
-                  }
-                  bonuses?: Array<{
-                    bonusCode?: string
-                    displayName?: string
-                    usageLimit?: number
-                    usageLimitWithPrecision?: number
-                    currentUsage?: number
-                    currentUsageWithPrecision?: number
-                    expiresAt?: string
-                    status?: string
-                  }>
-                }
-                interface UsageResponse {
-                  usageBreakdownList?: UsageBreakdownItem[]
-                  nextDateReset?: string
-                  subscriptionInfo?: {
-                    subscriptionTitle?: string
-                    type?: string
-                    overageCapability?: string
-                    upgradeCapability?: string
-                    subscriptionManagementTarget?: string
-                  }
-                  overageConfiguration?: {
-                    overageStatus?: string
-                    overageEnabled?: boolean
-                    overageLimit?: number | null
-                  }
-                }
                 console.log(`[BackgroundRefresh] Account ${account.id} machineId: ${account.machineId || 'undefined'}`)
-                const rawUsage = await getUsageAndLimits(newAccessToken, idp, undefined, account.machineId, region) as UsageResponse
+                const rawUsage = await getUsageAndLimits(newAccessToken, idp, resolvedBgProfileArn || existingProfileArn, account.machineId, region, account.email)
+                if (idp === 'Enterprise') userInfoData = rawUsage.userInfo
                 
                 // 解析使用量数据
                 const creditUsage = rawUsage.usageBreakdownList?.find(b => b.resourceType === 'CREDIT')
@@ -3920,6 +3904,7 @@ app.whenReady().then(async () => {
               } catch (apiError) {
                 const errMsg = apiError instanceof Error ? apiError.message : String(apiError)
                 console.log(`[BackgroundRefresh] Usage API error for ${account.id}:`, errMsg)
+                infoErrors.push(`Usage lookup failed: ${errMsg}`)
                 if (errMsg.includes('AccountSuspendedException') || errMsg.includes('423')) {
                   status = 'error'
                   errorMessage = errMsg
@@ -3928,13 +3913,21 @@ app.whenReady().then(async () => {
 
               // 调用 GetUserInfo API 获取用户状态
               try {
-                userInfoData = await getUserInfo(newAccessToken, idp, account.machineId)
+                if (idp !== 'Enterprise') userInfoData = await getUserInfo(newAccessToken, idp, account.machineId)
               } catch (apiError) {
                 const errMsg = apiError instanceof Error ? apiError.message : String(apiError)
+                infoErrors.push(`User info lookup failed: ${errMsg}`)
                 if (errMsg.includes('AccountSuspendedException') || errMsg.includes('423')) {
                   status = 'error'
                   errorMessage = errMsg
                 }
+              }
+              if (infoErrors.length > 0) {
+                infoFailedCount++
+                status = 'error'
+                errorMessage = infoErrors.join('. ')
+              } else {
+                infoSuccessCount++
               }
             }
 
@@ -3975,8 +3968,12 @@ app.whenReady().then(async () => {
       mainWindow?.webContents.send('background-refresh-progress', {
         completed,
         total: accounts.length,
-        success,
-        failed
+        success: success - infoFailedCount,
+        failed: failed + infoFailedCount,
+        tokenSuccessCount: success,
+        tokenFailedCount: failed,
+        infoSuccessCount,
+        infoFailedCount
       })
 
       // 批次间延迟，让主进程有喘息时间
@@ -3985,8 +3982,17 @@ app.whenReady().then(async () => {
       }
     }
 
-    console.log(`[BackgroundRefresh] Completed: ${success} success, ${failed} failed`)
-    return { success: true, completed, successCount: success, failedCount: failed }
+    console.log(`[BackgroundRefresh] Completed. Token processing ${success} success, ${failed} failed. Account info ${infoSuccessCount} success, ${infoFailedCount} failed.`)
+    return {
+      success: failed + infoFailedCount === 0,
+      completed,
+      successCount: success - infoFailedCount,
+      failedCount: failed + infoFailedCount,
+      tokenSuccessCount: success,
+      tokenFailedCount: failed,
+      infoSuccessCount,
+      infoFailedCount
+    }
   }
   // 暴露给主进程调度器复用（startMainPoolTokenRefresh）
   backgroundBatchRefreshImpl = backgroundBatchRefresh
@@ -3998,6 +4004,7 @@ app.whenReady().then(async () => {
   ipcMain.handle('background-batch-check', async (_event, accounts: Array<{
     id: string
     email: string
+    profileArn?: string
     credentials: {
       accessToken: string
       refreshToken?: string
@@ -4006,6 +4013,7 @@ app.whenReady().then(async () => {
       region?: string
       authMethod?: string
       provider?: string
+      profileArn?: string
     }
     idp?: string
   }>, concurrency: number = 10) => {
@@ -4036,14 +4044,11 @@ app.whenReady().then(async () => {
             }
 
             // 确定 idp
-            let idp = account.idp || 'BuilderId'
-            if (authMethod === 'social' && provider) {
-              idp = provider
-            }
+            const idp = getAccountProvider(provider, account.idp, authMethod)
 
             // 调用 API 获取用量和用户信息（根据配置选择 REST 或 CBOR 格式）
             const [usageRes, userInfoRes] = await Promise.allSettled([
-              getUsageAndLimits(accessToken, idp, undefined, undefined, account.credentials?.region, account.email) as Promise<{
+              getUsageAndLimits(accessToken, idp, account.profileArn || account.credentials?.profileArn, undefined, account.credentials?.region, account.email) as Promise<{
                 usageBreakdownList?: Array<{
                   resourceType?: string
                   displayName?: string
@@ -4088,12 +4093,7 @@ app.whenReady().then(async () => {
                   userId?: string
                 }
               }>,
-              kiroApiRequest<{
-                email?: string
-                userId?: string
-                status?: string
-                idp?: string
-              }>('GetUserInfo', { origin: 'KIRO_IDE' }, accessToken, idp, undefined, account.email).catch((err: Error) => {
+              (idp === 'Enterprise' ? Promise.resolve(null) : getUserInfo(accessToken, idp, undefined, account.email)).catch((err: Error) => {
                 // 封禁错误不能吞掉，需要在后续逻辑中检测
                 if (err.message.includes('423') || err.message.includes('AccountSuspended')) {
                   throw err
@@ -4254,6 +4254,9 @@ app.whenReady().then(async () => {
               }
             }
 
+            if (idp === 'Enterprise' && usageRes.status === 'fulfilled') {
+              userInfoData = usageRes.value.userInfo || null
+            }
             // 处理用户信息响应
             if (userInfoRes.status === 'fulfilled' && userInfoRes.value) {
               const rawUserInfo = userInfoRes.value
@@ -4382,9 +4385,7 @@ app.whenReady().then(async () => {
     try {
       const { refreshToken, clientId, clientSecret, region = 'us-east-1', authMethod, provider } = credentials
       // 确定 idp：社交登录使用 provider，IdC 也需要根据 provider 区分 BuilderId 和 Enterprise
-      const idp = provider && (provider === 'Enterprise' || provider === 'Github' || provider === 'Google') 
-        ? provider 
-        : 'BuilderId'
+      const idp = getAccountProvider(provider, undefined, authMethod)
       
       // 社交登录只需要 refreshToken，IdC 需要 clientId 和 clientSecret
       if (!refreshToken) {
@@ -5696,12 +5697,13 @@ app.whenReady().then(async () => {
         email: account.email,
         accessToken: account.credentials.accessToken,
         refreshToken: account.credentials?.refreshToken,
-        profileArn: account.profileArn,
+        profileArn: account.profileArn || account.credentials?.profileArn,
         expiresAt: account.credentials?.expiresAt,
         clientId: account.credentials?.clientId,
         clientSecret: account.credentials?.clientSecret,
         region: account.credentials?.region || 'us-east-1',
-        authMethod: account.credentials?.authMethod
+        authMethod: account.credentials?.authMethod,
+        provider: getAccountProvider(account.credentials?.provider, account.idp, account.credentials?.authMethod)
       }
 
       const models = await fetchKiroModels(proxyAccount)

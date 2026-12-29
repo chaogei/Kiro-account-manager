@@ -18,6 +18,7 @@ import type {
 import { proxyLogger } from './logger'
 import { getKProxyService } from '../kproxy'
 import { getSystemProxy, safeCreateProxyAgent } from './systemProxy'
+import { getKiroApiEndpoint, getKiroProfileRegion } from '../kiroRegions'
 import {
   countTokens,
   getModelContextLength,
@@ -1202,17 +1203,24 @@ function getAuthHeaders(account: ProxyAccount, _endpoint: typeof KIRO_ENDPOINTS[
 }
 
 // 获取排序后的端点列表（根据首选端点配置）
-function getSortedEndpoints(preferredEndpoint?: 'codewhisperer' | 'amazonq' | 'amazonq-cli'): typeof KIRO_ENDPOINTS {
-  if (!preferredEndpoint) return KIRO_ENDPOINTS.filter(ep => ep.name !== 'AmazonQCLI')
+function getSortedEndpoints(preferredEndpoint?: 'codewhisperer' | 'amazonq' | 'amazonq-cli', profileArn?: string): typeof KIRO_ENDPOINTS {
+  // Frankfurt uses the Q runtime hostname. Keep US endpoint behavior unchanged.
+  const endpoints = getKiroProfileRegion(undefined, profileArn) === 'eu-central-1'
+    ? KIRO_ENDPOINTS.filter(ep => ep.name !== 'CodeWhisperer').map(ep => ({
+        ...ep,
+        url: ep.url.replace('q.us-east-1.amazonaws.com', 'q.eu-central-1.amazonaws.com')
+      }))
+    : KIRO_ENDPOINTS
+  if (!preferredEndpoint) return endpoints.filter(ep => ep.name !== 'AmazonQCLI')
   
   // AmazonQ CLI 模式：只用这一个端点，失败不回退
   if (preferredEndpoint === 'amazonq-cli') {
-    return KIRO_ENDPOINTS.filter(ep => ep.name === 'AmazonQCLI')
+    return endpoints.filter(ep => ep.name === 'AmazonQCLI')
   }
   
   const preferredName = preferredEndpoint === 'codewhisperer' ? 'CodeWhisperer' : 'AmazonQ'
   
-  const sorted = KIRO_ENDPOINTS.filter(ep => ep.name !== 'AmazonQCLI')
+  const sorted = endpoints.filter(ep => ep.name !== 'AmazonQCLI')
   sorted.sort((a, b) => {
     if (a.name === preferredName) return -1
     if (b.name === preferredName) return 1
@@ -1245,7 +1253,6 @@ export async function callKiroApiStream(
 ): Promise<void> {
   const isEnterprise = account.provider === 'Enterprise' || account.authMethod === 'external_idp'
   // 所有账号类型均走正常端点优先级（含 fallback），不再强制 Enterprise 走 CodeWhisperer
-  const endpoints = getSortedEndpoints(preferredEndpoint)
 
   // Enterprise 缺 profileArn 时调 API 获取；BuilderId/Social 不需要（resolveProfileArn 会兜底，流式端点自动不传占位符）
   if (!account.profileArn && isEnterprise) {
@@ -1256,6 +1263,7 @@ export async function callKiroApiStream(
     }
   }
 
+  const endpoints = getSortedEndpoints(preferredEndpoint, account.profileArn)
   let lastError: Error | null = null
 
   for (const endpoint of endpoints) {
@@ -2237,15 +2245,8 @@ export interface KiroModel {
 }
 
 // 根据账号区域获取 Q Service 端点（官方插件使用 q.{region}.amazonaws.com）
-function getQServiceEndpoint(region?: string): string {
-  if (region?.startsWith('eu-')) return 'https://q.eu-central-1.amazonaws.com'
-  return 'https://q.us-east-1.amazonaws.com'
-}
-
-// 根据账号区域获取 CodeWhisperer Runtime 端点
-function getCodeWhispererEndpoint(region?: string): string {
-  if (region?.startsWith('eu-')) return 'https://codewhisperer.eu-central-1.amazonaws.com'
-  return 'https://codewhisperer.us-east-1.amazonaws.com'
+function getQServiceEndpoint(region?: string, profileArn?: string): string {
+  return getKiroApiEndpoint(region, profileArn)
 }
 
 /**
@@ -2254,8 +2255,6 @@ function getCodeWhispererEndpoint(region?: string): string {
  * 反代自动取第一个 profile。
  */
 export async function fetchEnterpriseProfileArn(account: ProxyAccount): Promise<string | undefined> {
-  const baseUrl = getCodeWhispererEndpoint(account.region)
-  const url = `${baseUrl}/ListAvailableProfiles`
   const machineId = getAccountMachineId(account.id, account.machineId)
 
   const headers: Record<string, string> = {
@@ -2267,48 +2266,46 @@ export async function fetchEnterpriseProfileArn(account: ProxyAccount): Promise<
     'amz-sdk-request': 'attempt=1; max=1'
   }
 
-  // 获取该账号类型对应的备用 ARN（403 时兜底，避免每次请求都重复尝试）
-  const fallbackArn = resolveProfileArn(account)
+  // Identity Center and the Kiro profile can be hosted in different regions.
+  // Keep account.region for OIDC, and discover profiles in both Kiro regions.
+  const preferredRegion = account.profileArn?.split(':')[3] || account.region
+  const regions = preferredRegion?.startsWith('eu-')
+    ? ['eu-central-1', 'us-east-1']
+    : ['us-east-1', 'eu-central-1']
 
-  try {
-    const response = await fetchWithProxy(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({})
-    }, account)
+  for (const region of regions) {
+    const url = `${getQServiceEndpoint(region)}/ListAvailableProfiles`
+    try {
+      const response = await fetchWithProxy(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({})
+      }, account)
 
-    if (!response.ok) {
-      const errBody = await response.text().catch(() => '')
-      console.error(`[KiroAPI] ListAvailableProfiles failed: ${response.status}`, errBody.slice(0, 200))
-      // 403 = 无权限（BuilderId/Social 账号不支持此 API）→ 返回备用 ARN 作为缓存，不再重复尝试
-      if (response.status === 403 && fallbackArn) {
-        console.log(`[KiroAPI] Using fallback profileArn for ${account.provider || 'unknown'}: ${fallbackArn}`)
-        return fallbackArn
+      if (!response.ok) {
+        console.warn(`[KiroAPI] ListAvailableProfiles in ${region} failed: ${response.status}`)
+        continue
       }
-      return undefined
-    }
 
-    const data = await response.json() as { profiles?: Array<{ arn?: string; profileName?: string }> }
-    const profiles = data.profiles || []
-    if (profiles.length === 0) {
-      console.warn('[KiroAPI] ListAvailableProfiles: no profiles returned')
-      return undefined
-    }
+      const data = await response.json() as { profiles?: Array<{ arn?: string; profileName?: string }> }
+      const arn = data.profiles?.find(profile => profile.arn)?.arn
+      if (arn) {
+        console.log(`[KiroAPI] Enterprise profileArn resolved in ${region}: ${arn}`)
+        return arn
+      }
 
-    const arn = profiles[0].arn
-    if (arn) {
-      console.log(`[KiroAPI] Enterprise profileArn resolved: ${arn}`)
+      console.log(`[KiroAPI] ListAvailableProfiles in ${region}: no profiles returned`)
+    } catch (error) {
+      console.error(`[KiroAPI] ListAvailableProfiles in ${region} failed:`, error)
     }
-    return arn || undefined
-  } catch (error) {
-    console.error('[KiroAPI] fetchEnterpriseProfileArn error:', error)
-    return undefined
   }
+
+  // Only persist a profile returned by the service for this login.
+  return undefined
 }
 
 // 获取 Kiro 官方模型列表（支持分页，与官方插件一致传递 profileArn）
 export async function fetchKiroModels(account: ProxyAccount, signal?: AbortSignal): Promise<KiroModel[]> {
-  const baseUrl = getQServiceEndpoint(account.region)
   const machineId = getAccountMachineId(account.id, account.machineId)
   
   const headers: Record<string, string> = {
@@ -2333,6 +2330,11 @@ export async function fetchKiroModels(account: ProxyAccount, signal?: AbortSigna
     }
   }
 
+  if (isEnterprise && !account.profileArn) {
+    throw new Error('No accessible Kiro profile was found for this Enterprise account')
+  }
+  const baseUrl = getQServiceEndpoint(account.region, account.profileArn)
+
   try {
     do {
       const params = new URLSearchParams({ origin: 'AI_EDITOR', maxResults: '50' })
@@ -2352,7 +2354,7 @@ export async function fetchKiroModels(account: ProxyAccount, signal?: AbortSigna
       if (!response.ok) {
         const errBody = await response.text().catch(() => '')
         console.error(`[KiroAPI] ListAvailableModels failed: ${response.status}`, errBody.slice(0, 300))
-        break
+        throw new Error(`ListAvailableModels failed (HTTP ${response.status}): ${errBody.slice(0, 300)}`)
       }
 
       const data = await response.json()
@@ -2364,7 +2366,7 @@ export async function fetchKiroModels(account: ProxyAccount, signal?: AbortSigna
   } catch (error) {
     if (signal?.aborted) throw getAbortError(signal)
     console.error('[KiroAPI] ListAvailableModels error:', error)
-    return allModels.length > 0 ? allModels : []
+    throw error
   }
 }
 
@@ -2405,7 +2407,7 @@ function getSubscriptionAmzUserAgent(machineId?: string): string {
 
 // 获取可用订阅列表
 export async function fetchAvailableSubscriptions(account: ProxyAccount): Promise<SubscriptionListResponse> {
-  const baseUrl = getQServiceEndpoint(account.region)
+  const baseUrl = getQServiceEndpoint(account.region, account.profileArn)
   const url = `${baseUrl}/listAvailableSubscriptions`
   const machineId = getAccountMachineId(account.id, account.machineId)
   
@@ -2455,7 +2457,7 @@ export async function fetchSubscriptionToken(
   account: ProxyAccount,
   subscriptionType?: string
 ): Promise<SubscriptionTokenResponse> {
-  const baseUrl = getQServiceEndpoint(account.region)
+  const baseUrl = getQServiceEndpoint(account.region, account.profileArn)
   const url = `${baseUrl}/CreateSubscriptionToken`
   const machineId = getAccountMachineId(account.id, account.machineId)
   
@@ -2504,7 +2506,7 @@ export async function setUserPreference(
   account: ProxyAccount,
   overageStatus: 'ENABLED' | 'DISABLED'
 ): Promise<{ success: boolean; error?: string }> {
-  const baseUrl = getQServiceEndpoint(account.region)
+  const baseUrl = getQServiceEndpoint(account.region, account.profileArn)
   const url = `${baseUrl}/setUserPreference`
   const machineId = getAccountMachineId(account.id, account.machineId)
 
